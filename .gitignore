@@ -1,0 +1,20 @@
+# Python / Virtual Environment
+backend/venv/
+backend/.env
+backend/database.db
+backend/chroma_db/
+backend/uploads/
+backend/.pytest_cache/
+.pytest_cache/
+*.pyc
+__pycache__/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/*.local
+
+# OS files
+.DS_Store
+Thumbs.db

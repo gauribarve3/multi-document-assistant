@@ -258,7 +258,7 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in your browser to view the 
 
 Check out the 30-second product launch video demonstrating DocAssist's agentic pipeline, multi-tenant workspace separation, and lightning-fast semantic query cache:
 
-<video src="brag-output/brag.mp4" controls width="100%"></video>
+[![Watch the Product Launch Video](brag-output/thumbnail_with_play.jpg)](brag-output/brag.mp4)
 
 ---
 

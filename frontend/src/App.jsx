@@ -70,6 +70,7 @@ export default function App() {
   const [urlType, setUrlType] = useState('WEB');
   const [urlTitle, setUrlTitle] = useState('');
   const [ingestLoading, setIngestLoading] = useState(false);
+  const [deleteConfirmId, setDeleteConfirmId] = useState(null);
 
   // ── Dashboard stats ───────────────────────────────────────────────────────
   const [stats, setStats] = useState({ total_documents: 0, duplicate_documents: 0, pii_redacted_documents: 0, modality_distribution: {} });
@@ -297,6 +298,7 @@ export default function App() {
         sources,
         citations: data.citations,
         is_refused: data.is_refused,
+        from_cache: data.from_cache || false,
         id: Date.now() + '-a',
         // Agentic pipeline data:
         clarification: data.clarification,
@@ -358,6 +360,31 @@ export default function App() {
     } catch (err) { console.error(err); }
   };
 
+  // ── Polling helper for async ingestion ────────────────────────────────────
+  const pollIngestionStatus = (docId, docTitle) => {
+    const interval = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_URL}/documents/${docId}/status`);
+        if (!res.ok) { clearInterval(interval); return; }
+        const data = await res.json();
+        if (data.ingestion_status === 'COMPLETED') {
+          clearInterval(interval);
+          showAlert(`\u2705 '${docTitle}' processed successfully!`);
+          fetchDocuments();
+          fetchStats();
+        } else if (data.ingestion_status === 'FAILED') {
+          clearInterval(interval);
+          showAlert(`\u274C '${docTitle}' ingestion failed: ${data.ingestion_error || 'Unknown error'}`, 'error');
+          fetchDocuments();
+        }
+      } catch {
+        clearInterval(interval);
+      }
+    }, 2000);
+    // Safety stop after 5 minutes
+    setTimeout(() => clearInterval(interval), 300000);
+  };
+
   const handleFileUpload = async (e) => {
     e.preventDefault();
     if (!uploadFile) return showAlert('Please select a file', 'error');
@@ -374,9 +401,15 @@ export default function App() {
       const res = await fetch(`${API_URL}/documents/upload`, { method: 'POST', body: formData });
       const data = await res.json();
       if (res.ok) {
-        showAlert(`'${data.title}' ingested successfully!`);
+        showAlert(`'${data.title}' queued for processing...`);
         setUploadFile(null); setUploadTitle('');
-        fetchDocuments(); fetchStats();
+        fetchDocuments();
+        // Start polling for completion
+        if (data.ingestion_status === 'PROCESSING') {
+          pollIngestionStatus(data.id, data.title);
+        } else {
+          fetchStats();
+        }
       } else {
         showAlert(data.detail || 'Upload failed', 'error');
       }
@@ -403,9 +436,14 @@ export default function App() {
       const res = await fetch(`${API_URL}/documents/url`, { method: 'POST', body: formData });
       const data = await res.json();
       if (res.ok) {
-        showAlert('URL content ingested successfully!');
+        showAlert('URL content queued for processing...');
         setUrlInput(''); setUrlTitle('');
-        fetchDocuments(); fetchStats();
+        fetchDocuments();
+        if (data.ingestion_status === 'PROCESSING') {
+          pollIngestionStatus(data.id, data.title);
+        } else {
+          fetchStats();
+        }
       } else {
         showAlert(data.detail || 'URL ingestion failed', 'error');
       }
@@ -417,13 +455,14 @@ export default function App() {
   };
 
   const handleDeleteDoc = async (id) => {
-    if (!confirm('Delete this document?')) return;
     try {
       const res = await fetch(`${API_URL}/documents/${id}`, { method: 'DELETE' });
       if (res.ok) { 
-        showAlert('Document deleted'); 
+        showAlert('Document deleted successfully'); 
         fetchDocuments(); 
         fetchStats(); 
+      } else {
+        showAlert('Failed to delete document', 'error');
       }
     } catch (err) { 
       showAlert('Delete failed', 'error'); 
@@ -601,6 +640,9 @@ export default function App() {
                       <div className="message-body">
                         <div className={`bubble ${msg.role === 'user' ? 'user' : msg.is_error ? 'error' : 'assistant'}`}>
                           {msg.content}
+                          {msg.from_cache && (
+                            <span className="cache-badge" title="Served from semantic cache">⚡ Cached</span>
+                          )}
                         </div>
 
                         {/* Clarification Agent Card */}
@@ -1049,7 +1091,7 @@ export default function App() {
               ) : (
                 <div className="doc-list">
                   {documents.map(doc => (
-                    <div key={doc.id} className="doc-item">
+                    <div key={doc.id} className={`doc-item ${doc.ingestion_status === 'PROCESSING' ? 'doc-processing' : ''}`}>
                       <span className="doc-icon">{SOURCE_ICONS[doc.source_type] || '📄'}</span>
                       <div className="doc-info">
                         <div className="doc-title">{doc.title}</div>
@@ -1057,9 +1099,30 @@ export default function App() {
                           {doc.source_type} · Indexed on {new Date(doc.created_at).toLocaleDateString()}
                         </div>
                       </div>
+                      {doc.ingestion_status === 'PROCESSING' && <span className="doc-badge badge-processing">⏳ Processing...</span>}
+                      {doc.ingestion_status === 'FAILED' && <span className="doc-badge badge-failed">❌ Failed</span>}
                       {doc.is_duplicate && <span className="doc-badge badge-dup">Duplicate (Skipped vector generation)</span>}
                       {doc.pii_redacted && <span className="doc-badge badge-pii">PII Cleaned</span>}
-                      <button onClick={() => handleDeleteDoc(doc.id)} className="doc-delete" title="Purge document">🗑</button>
+                      {deleteConfirmId === doc.id ? (
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          <button 
+                            onClick={() => { handleDeleteDoc(doc.id); setDeleteConfirmId(null); }} 
+                            className="doc-badge badge-failed" 
+                            style={{ padding: '4px 8px', fontSize: 10, cursor: 'pointer', border: '1px solid rgba(239,68,68,0.3)' }}
+                          >
+                            ⚠️ Confirm Delete
+                          </button>
+                          <button 
+                            onClick={() => setDeleteConfirmId(null)} 
+                            className="doc-badge" 
+                            style={{ padding: '4px 8px', fontSize: 10, cursor: 'pointer', background: 'rgba(255,255,255,0.1)', color: '#fff', border: '1px solid rgba(255,255,255,0.2)' }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button onClick={() => setDeleteConfirmId(doc.id)} className="doc-delete" title="Purge document">🗑</button>
+                      )}
                     </div>
                   ))}
                 </div>

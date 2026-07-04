@@ -58,6 +58,8 @@ class Document(Base):
     duplicate_of_id = Column(String(36), nullable=True)
     duplicate_type = Column(String(50), nullable=True)  # EXACT, SEMANTIC
     pii_redacted = Column(Boolean, default=False)
+    ingestion_status = Column(String(20), default="COMPLETED")  # PROCESSING, COMPLETED, FAILED
+    ingestion_error = Column(Text, nullable=True)
 
     user = relationship("User", back_populates="documents")
     chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")

@@ -3,7 +3,8 @@ import uuid
 import shutil
 from datetime import datetime
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -16,11 +17,13 @@ from app.schemas.document import (
 )
 from app.agents.orchestrator import run_orchestrated_query
 from app.services.ingestion.parser import ingest_source
+from app.services.ingestion.ingestion_worker import process_document_async
 from app.services.duplicate import calculate_hash, check_exact_duplicate
 from app.services.vector_store import vector_store_service
 from app.services.bm25 import bm25_service
 from app.services.retrieval import retrieve_hybrid_context
 from app.services.qa import run_grounded_qa, generate_document_tldr, synthesize_documents_context
+from app.services.semantic_cache import semantic_cache
 
 router = APIRouter()
 
@@ -121,6 +124,7 @@ def get_chat_messages(user_id: str, session_id: str, db: Session = Depends(get_d
 
 @router.post("/documents/upload", response_model=DocumentResponse)
 def upload_document(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     source_type: str = Form(...),
     title: str = Form(...),
@@ -136,13 +140,6 @@ def upload_document(
     with open(saved_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    try:
-        chunks, content_hash, pii_logs = ingest_source(saved_path, source_type)
-    except Exception as e:
-        if os.path.exists(saved_path):
-            os.remove(saved_path)
-        raise HTTPException(status_code=400, detail=f"Ingestion failed: {str(e)}")
-
     pub_date = None
     if publication_date:
         try:
@@ -150,99 +147,46 @@ def upload_document(
         except ValueError:
             pub_date = datetime.utcnow()
 
-    exact_dup = check_exact_duplicate(db, content_hash)
     doc_id = str(uuid.uuid4())
-    is_duplicate = False
-    dup_of_id = None
-    dup_type = None
 
-    if exact_dup:
-        is_duplicate = True
-        dup_of_id = exact_dup.id
-        dup_type = "EXACT"
-
+    # Create document immediately with PROCESSING status
     new_doc = Document(
         id=doc_id,
         user_id=user_id,
         title=title,
         source_type=source_type.upper(),
         source_url_path=saved_path,
-        sha256_hash=content_hash,
+        sha256_hash="pending",
         publication_date=pub_date or datetime.utcnow(),
         language=language,
-        is_duplicate=is_duplicate,
-        duplicate_of_id=dup_of_id,
-        duplicate_type=dup_type,
-        pii_redacted=len(pii_logs) > 0
+        ingestion_status="PROCESSING",
     )
 
     db.add(new_doc)
     db.commit()
+    db.refresh(new_doc)
 
-    db_chunks = []
-    for idx, chunk in enumerate(chunks):
-        chunk_id = str(uuid.uuid4())
-        new_chunk = DocumentChunk(
-            id=chunk_id,
-            document_id=doc_id,
-            chunk_index=idx,
-            content=chunk["content"],
-            raw_content=chunk.get("raw_content"),
-            metadata_json=chunk["metadata"]
-        )
-        db.add(new_chunk)
-        db_chunks.append({
-            "id": chunk_id,
-            "content": chunk["content"],
-            "metadata_json": chunk["metadata"],
-            "chunk_index": idx,
-            "source_type": source_type.upper(),
-            "title": title
-        })
-    db.commit()
+    # Enqueue heavy processing to background
+    background_tasks.add_task(
+        process_document_async,
+        document_id=doc_id,
+        source_path_or_url=saved_path,
+        source_type=source_type,
+        title=title,
+        user_id=user_id,
+        is_file_upload=True,
+    )
 
-    # Semantic duplicate check
-    if not is_duplicate and db_chunks:
-        first_chunk_text = db_chunks[0]["content"]
-        matches = vector_store_service.search(first_chunk_text, limit=1, user_id=user_id)
-        if matches and matches[0]["score"] > settings.SEMANTIC_DUP_THRESHOLD:
-            is_duplicate = True
-            dup_of_id = matches[0]["document_id"]
-            dup_type = "SEMANTIC"
-
-            new_doc.is_duplicate = True
-            new_doc.duplicate_of_id = dup_of_id
-            new_doc.duplicate_type = dup_type
-            db.commit()
-
-            dup_log = DuplicationLog(
-                id=str(uuid.uuid4()),
-                original_document_id=dup_of_id,
-                duplicate_document_id=doc_id,
-                similarity_score=matches[0]["score"]
-            )
-            db.add(dup_log)
-            db.commit()
-
-    # Index non-duplicates
-    if not is_duplicate:
-        vector_store_service.add_chunks(doc_id, db_chunks, user_id=user_id)
-        bm25_service.invalidate_cache(user_id=user_id)
-    elif exact_dup:
-        dup_log = DuplicationLog(
-            id=str(uuid.uuid4()),
-            original_document_id=exact_dup.id,
-            duplicate_document_id=doc_id,
-            similarity_score=1.0
-        )
-        db.add(dup_log)
-        db.commit()
+    # Invalidate semantic cache for this user since corpus is changing
+    if user_id:
+        semantic_cache.invalidate(user_id)
 
     return new_doc
 
 
 @router.post("/documents/url", response_model=DocumentResponse)
 def ingest_url(
+    background_tasks: BackgroundTasks,
     url: str = Form(...),
     source_type: str = Form(...),
     title: str = Form(...),
@@ -251,11 +195,6 @@ def ingest_url(
     language: Optional[str] = Form("en"),
     db: Session = Depends(get_db)
 ):
-    try:
-        chunks, content_hash, pii_logs = ingest_source(url, source_type)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Ingestion failed: {str(e)}")
-
     pub_date = None
     if publication_date:
         try:
@@ -263,16 +202,7 @@ def ingest_url(
         except ValueError:
             pub_date = datetime.utcnow()
 
-    exact_dup = check_exact_duplicate(db, content_hash)
     doc_id = str(uuid.uuid4())
-    is_duplicate = False
-    dup_of_id = None
-    dup_type = None
-
-    if exact_dup:
-        is_duplicate = True
-        dup_of_id = exact_dup.id
-        dup_type = "EXACT"
 
     new_doc = Document(
         id=doc_id,
@@ -280,76 +210,47 @@ def ingest_url(
         title=title,
         source_type=source_type.upper(),
         source_url_path=url,
-        sha256_hash=content_hash,
+        sha256_hash="pending",
         publication_date=pub_date or datetime.utcnow(),
         language=language,
-        is_duplicate=is_duplicate,
-        duplicate_of_id=dup_of_id,
-        duplicate_type=dup_type,
-        pii_redacted=len(pii_logs) > 0
+        ingestion_status="PROCESSING",
     )
 
     db.add(new_doc)
     db.commit()
+    db.refresh(new_doc)
 
-    db_chunks = []
-    for idx, chunk in enumerate(chunks):
-        chunk_id = str(uuid.uuid4())
-        new_chunk = DocumentChunk(
-            id=chunk_id,
-            document_id=doc_id,
-            chunk_index=idx,
-            content=chunk["content"],
-            raw_content=chunk.get("raw_content"),
-            metadata_json=chunk["metadata"]
-        )
-        db.add(new_chunk)
-        db_chunks.append({
-            "id": chunk_id,
-            "content": chunk["content"],
-            "metadata_json": chunk["metadata"],
-            "chunk_index": idx,
-            "source_type": source_type.upper(),
-            "title": title
-        })
-    db.commit()
+    # Enqueue heavy processing to background
+    background_tasks.add_task(
+        process_document_async,
+        document_id=doc_id,
+        source_path_or_url=url,
+        source_type=source_type,
+        title=title,
+        user_id=user_id,
+        is_file_upload=False,
+    )
 
-    if not is_duplicate and db_chunks:
-        first_chunk_text = db_chunks[0]["content"]
-        matches = vector_store_service.search(first_chunk_text, limit=1, user_id=user_id)
-        if matches and matches[0]["score"] > settings.SEMANTIC_DUP_THRESHOLD:
-            is_duplicate = True
-            dup_of_id = matches[0]["document_id"]
-            dup_type = "SEMANTIC"
-
-            new_doc.is_duplicate = True
-            new_doc.duplicate_of_id = dup_of_id
-            new_doc.duplicate_type = dup_type
-            db.commit()
-
-            dup_log = DuplicationLog(
-                id=str(uuid.uuid4()),
-                original_document_id=dup_of_id,
-                duplicate_document_id=doc_id,
-                similarity_score=matches[0]["score"]
-            )
-            db.add(dup_log)
-            db.commit()
-
-    if not is_duplicate:
-        vector_store_service.add_chunks(doc_id, db_chunks, user_id=user_id)
-        bm25_service.invalidate_cache(user_id=user_id)
-    elif exact_dup:
-        dup_log = DuplicationLog(
-            id=str(uuid.uuid4()),
-            original_document_id=exact_dup.id,
-            duplicate_document_id=doc_id,
-            similarity_score=1.0
-        )
-        db.add(dup_log)
-        db.commit()
+    # Invalidate semantic cache for this user since corpus is changing
+    if user_id:
+        semantic_cache.invalidate(user_id)
 
     return new_doc
+
+
+@router.get("/documents/{document_id}/status")
+def get_document_status(document_id: str, db: Session = Depends(get_db)):
+    """Poll the ingestion status of a document."""
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return {
+        "document_id": doc.id,
+        "title": doc.title,
+        "ingestion_status": doc.ingestion_status or "COMPLETED",
+        "ingestion_error": doc.ingestion_error,
+        "is_duplicate": doc.is_duplicate,
+    }
 
 
 @router.get("/documents", response_model=List[DocumentResponse])
@@ -367,10 +268,26 @@ def delete_document(document_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Document not found")
 
     user_id = doc.user_id
+    
+    # 1. Delete physical file from disk
+    if doc.source_url_path and os.path.exists(doc.source_url_path):
+        try:
+            os.remove(doc.source_url_path)
+            print(f"[Router] Deleted physical file: {doc.source_url_path}")
+        except Exception as e:
+            print(f"[Router] Failed to delete file {doc.source_url_path}: {e}")
+
+    # 2. Delete chunks from ChromaDB
     vector_store_service.delete_document(document_id)
+    
+    # 3. Delete document row from SQL DB (cascades to chunks)
     db.delete(doc)
     db.commit()
+    
+    # 4. Invalidate local services caches (BM25 and Semantic cache)
     bm25_service.invalidate_cache(user_id=user_id)
+    semantic_cache.invalidate(user_id or "anonymous")
+    
     return {"message": "Document deleted successfully"}
 
 

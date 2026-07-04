@@ -24,6 +24,7 @@ from app.agents.critique_agent import run_critique_pipeline
 
 from app.services.retrieval import retrieve_hybrid_context
 from app.services.qa import run_grounded_qa
+from app.services.semantic_cache import semantic_cache
 
 from app.models.document import Document
 from app.schemas.document import (
@@ -48,7 +49,29 @@ def run_orchestrated_query(
     """
     audit = AgentAuditTrail()
 
-    # ── Step 0: Gather corpus metadata for clarification ─────────────────
+    # ── Step 0a: Check Semantic Cache ────────────────────────────────────
+    query_embedding = None
+    try:
+        from app.core.ai_client import ai_client
+        query_embedding = ai_client.embed_content(query)
+        cached = semantic_cache.get(user_id or "anonymous", query_embedding)
+        if cached:
+            audit.log(
+                agent_name="SemanticCache",
+                action="cache_hit",
+                input_summary=f"Query: {query[:80]}",
+                output_summary="Returning cached response",
+                reasoning="Semantically similar query was previously answered",
+            )
+            # Return the cached response with cache flag
+            cached_response = OrchestratedResponse(**cached)
+            cached_response.from_cache = True
+            cached_response.agent_logs = [AgentLogEntry(**log) for log in audit.get_logs()]
+            return cached_response
+    except Exception as e:
+        print(f"[SemanticCache] Cache lookup failed: {e}")
+
+    # ── Step 0b: Gather corpus metadata for clarification ────────────────
     user_docs = db.query(Document).filter(Document.user_id == user_id).all() if user_id else []
     corpus_titles = [d.title for d in user_docs]
     corpus_snippets = [d.title for d in user_docs]  # title as a quick proxy
@@ -167,7 +190,7 @@ def run_orchestrated_query(
         final_answer = critique_result["corrected_answer"]
 
     # ── Build response ───────────────────────────────────────────────────
-    return OrchestratedResponse(
+    response = OrchestratedResponse(
         # Core QA fields
         query=query,
         answer=final_answer,
@@ -191,3 +214,17 @@ def run_orchestrated_query(
         answer_diff=critique_result.get("answer_diff", []),
         agent_logs=[AgentLogEntry(**log) for log in audit.get_logs()],
     )
+
+    # ── Store in Semantic Cache ───────────────────────────────────────────
+    if query_embedding and not response.is_refused:
+        try:
+            semantic_cache.put(
+                user_id=user_id or "anonymous",
+                query_embedding=query_embedding,
+                query_text=query,
+                response=response.model_dump(),
+            )
+        except Exception as e:
+            print(f"[SemanticCache] Failed to cache response: {e}")
+
+    return response

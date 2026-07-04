@@ -65,6 +65,8 @@ class DocumentResponse(DocumentBase):
     duplicate_of_id: Optional[str] = None
     duplicate_type: Optional[str] = None
     pii_redacted: bool
+    ingestion_status: Optional[str] = "COMPLETED"
+    ingestion_error: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -212,6 +214,7 @@ class OrchestratedResponse(BaseModel):
     is_refused: bool = False
     missing_knowledge: Optional[str] = None
     suggested_sources: List[str] = []
+    from_cache: bool = False
 
     # Agentic extensions
     clarification: Optional[ClarificationResult] = None

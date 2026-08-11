@@ -8,6 +8,7 @@ Cache is scoped per user_id and invalidated when new documents are ingested.
 """
 
 import time
+# pyrefly: ignore [missing-import]
 import numpy as np
 from typing import Optional, Dict, List, Any, Tuple
 

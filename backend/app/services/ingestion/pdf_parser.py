@@ -1,4 +1,5 @@
 import os
+# pyrefly: ignore [missing-import]
 import pdfplumber
 from typing import List, Dict, Any, Tuple
 
@@ -12,6 +13,7 @@ def _render_page_to_image_bytes(file_path: str, page_num: int) -> bytes:
     Returns raw PNG bytes suitable for sending to a vision model.
     page_num is 0-indexed.
     """
+    # pyrefly: ignore [missing-import]
     import fitz  # PyMuPDF
     doc = fitz.open(file_path)
     page = doc.load_page(page_num)

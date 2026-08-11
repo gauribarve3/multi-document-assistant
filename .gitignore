@@ -1,6 +1,8 @@
 # Python / Virtual Environment
 backend/venv/
 backend/.env
+.env
+.env.*
 backend/database.db
 backend/chroma_db/
 backend/uploads/

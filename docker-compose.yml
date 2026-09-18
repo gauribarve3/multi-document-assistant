@@ -1,14 +1,14 @@
 version: '3.8'
 
 services:
-  backend:
+  server:
     build:
-      context: ./backend
+      context: ./server
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
     volumes:
-      - ./backend:/app
+      - ./server:/app
       # Avoid mounting node_modules or database file over container if local exists
       - /app/venv
     environment:
@@ -17,17 +17,17 @@ services:
       - CHROMA_DB_PATH=./chroma_db
     restart: always
 
-  frontend:
+  client:
     build:
-      context: ./frontend
+      context: ./client
       dockerfile: Dockerfile
     ports:
       - "3000:3000"
     volumes:
-      - ./frontend:/app
+      - ./client:/app
       - /app/node_modules
     environment:
       - VITE_API_URL=http://localhost:8000/api/v1
     depends_on:
-      - backend
+      - server
     restart: always

@@ -1,21 +1,23 @@
 # Python / Virtual Environment
-backend/venv/
-backend/.env
+server/venv/
+server/.env
 .env
 .env.*
-backend/database.db
-backend/chroma_db/
-backend/uploads/
-backend/.pytest_cache/
+!.env.example
+!*/.env.example
+server/database.db
+server/chroma_db/
+server/uploads/
+server/.pytest_cache/
 .pytest_cache/
 *.pyc
 __pycache__/
 
 # Node / Frontend
-frontend/node_modules/
-frontend/dist/
-frontend/dist-ssr/
-frontend/*.local
+client/node_modules/
+client/dist/
+client/dist-ssr/
+client/*.local
 
 # OS files
 .DS_Store

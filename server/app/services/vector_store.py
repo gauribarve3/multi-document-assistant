@@ -87,16 +87,11 @@ class VectorStoreService:
         Queries ChromaDB for semantic nearest neighbors.
         When user_id is provided, restricts results to that user's documents only.
         """
-        where_clauses = {}
+        where_clauses = dict(filters or {})
 
-        # Always scope to user when provided
+        # Set last, so a request's own filters can never replace the user scope
         if user_id:
             where_clauses["user_id"] = user_id
-
-        # Merge any additional caller-supplied filters
-        if filters:
-            for k, v in filters.items():
-                where_clauses[k] = v
 
         where = None
         if len(where_clauses) == 1:
